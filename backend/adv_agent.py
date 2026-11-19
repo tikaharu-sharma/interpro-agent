@@ -1195,7 +1195,36 @@ def _fetch_ncbi_genes(gene_ids: str) -> tuple[list[dict], list[str]]:
     genes = [report["gene"] for report in response.json().get("reports", [])]
     found = {gene["gene_id"] for gene in genes}
     missing = [i for i in ids if i not in found]
+
+    if genes:
+        # Second request: the transcripts and proteins (XP_/NP_ accessions) of the found genes.
+        response = requests.get(NCBI_GENE_URL + ",".join(found) + "/product_report", timeout=10)
+        response.raise_for_status()
+        products = {report["product"]["gene_id"]: report["product"] for report in response.json().get("reports", [])}
+        for gene in genes:
+            gene["products"] = products.get(gene["gene_id"], {})
+
     return genes, missing
+
+
+MAX_NCBI_PROTEINS_PER_GENE = 10
+
+
+def _ncbi_gene_proteins(gene: dict) -> list[dict]:
+    """One entry per distinct protein (isoform) of the gene, from its product report."""
+    proteins = {}
+    for transcript in (gene.get("products") or {}).get("transcripts", []):
+        protein = transcript.get("protein")
+        if protein and protein.get("accession_version") not in proteins:
+            accession = protein["accession_version"]
+            proteins[accession] = {
+                "accession": accession,
+                "name": protein.get("name"),
+                "length": protein.get("length"),
+                "transcript": transcript.get("accession_version"),
+                "url": f"https://www.ncbi.nlm.nih.gov/protein/{accession}",
+            }
+    return list(proteins.values())[:MAX_NCBI_PROTEINS_PER_GENE]
 
 
 NCBI_GO_CATEGORIES = {
@@ -1225,6 +1254,7 @@ def _summarize_ncbi_gene(gene: dict) -> dict:
         "annotation_release": annotation.get("annotation_name"),
         "transcript_count": gene.get("transcript_count"),
         "protein_count": gene.get("protein_count"),
+        "proteins": _ncbi_gene_proteins(gene),
         "go_terms": {
             category: {term["go_id"]: term["name"] for term in go[key]}
             for key, category in NCBI_GO_CATEGORIES.items()
@@ -1254,7 +1284,9 @@ def ncbi_lookup(gene_ids: str) -> str:
 
     Returns, for each gene: symbol, description, organism, gene type,
     chromosome, genomic location, assembly, annotation release, transcript
-    and protein counts, GO terms by category, and a link to the NCBI Gene page.
+    and protein counts, the encoded proteins (RefSeq accession, name, length,
+    transcript, and a link to the NCBI Protein page with the sequence; at most
+    10 per gene), GO terms by category, and a link to the NCBI Gene page.
     IDs that NCBI does not know are listed under "not_found".
     """
     if gene_ids.count(",") >= MAX_NCBI_GENES:
@@ -1380,6 +1412,10 @@ TOOL SELECTION RULES
     - NCBI genes are not linked to database proteins. Never
       claim an NCBI gene corresponds to a database protein
       based on its name or description.
+    - The lab database may still contain the same gene under a
+      different ID (UniProt accession, CISIN_ or KPL71_ gene name).
+      Never say a gene is absent from the database; at most say
+      that it cannot be linked to it automatically.
 
 
 
@@ -1432,9 +1468,11 @@ ANSWER RULES
 
 ANSWER STYLE
 
-- Be concise. Answer the question with the retrieved facts and stop.
-- Do not add "next steps", suggestions, offers of further help,
-  or closing remarks.
+- Present all relevant retrieved facts. Use markdown tables for
+  structured data (gene details, proteins, GO terms, InterPro entries)
+  and short headings to separate sections.
+- End the answer after the retrieved facts. Do not add "next steps",
+  suggestions, offers of further help, or closing remarks.
 - Do not add interpretation, background biology, or predicted roles
   that are not in a tool result.
 - Do not call genes orthologs or homologs unless analyze_orthologs
