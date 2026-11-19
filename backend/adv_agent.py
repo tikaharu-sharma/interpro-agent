@@ -351,8 +351,10 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
     if not query.strip():
         raise ValueError("Search query cannot be empty.")
     
+    limit = max(1, min(limit, 100))
+
     original_query = query
-    query = PHYTOZOME_CITRUS_ID.sub(r"CISIN_1g\1mg", query)  
+    query = PHYTOZOME_CITRUS_ID.sub(r"CISIN_1g\1mg", query)
 
     with Session(engine) as session:
         protein_query = session.query(Protein).filter(
@@ -365,19 +367,8 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
         if taxon_id:
             protein_query = protein_query.filter(Protein.taxon_id == taxon_id)
 
-        if protein_query is None:
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=f"Proteins not found.",
-                            tool_call_id=runtime.tool_call_id
-                        )
-                    ]
-                }
-            )
-
-        proteins = (protein_query.order_by(Protein.accession).limit(limit).all())
+        total = protein_query.count()
+        proteins =(protein_query.order_by(Protein.accession).limit(limit).all())
         protein_data = [serialize_protein(protein) for protein in proteins]
 
     return Command(
@@ -386,9 +377,10 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
             "messages": [
                 ToolMessage(
                     content=(
-                        f"Found {len(protein_data)} proteins "
-                        f"matching '{query}'"
+                        f"Found {total} proteins matching '{query}'"
                         + (f" (converted from Phytozome ID '{original_query}')" if query != original_query else "")
+                        + (f". Only the first {len(protein_data)} are returned (limit={limit}): tell the user there are {total} in total, "
+                           f"or call again with a higher limit (max 100) if they need all of them" if total > len(protein_data) else "")
                         + "."
                     ),
                     tool_call_id=runtime.tool_call_id

@@ -15,7 +15,7 @@ export default function MessageBubble({ message }: Props) {
 
     return (
         <div className={`msg ${message.role}${message.error ? " error" : ""}`}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text.replace(/<br\s*\/?>/gi, "; ")}</ReactMarkdown>
             {data && data.proteins.length > 0 && <ProteinsTable proteins={data.proteins} />}
             {data && data.go_terms.length > 0 && <GoTermsTable goTerms={data.go_terms} />}
             {data && data.entities.length > 0 && <EntitiesTable entities={data.entities} />}
