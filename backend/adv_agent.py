@@ -1169,6 +1169,98 @@ def analyze_orthologs(
         }
     )
 
+NCBI_GENE_URL = "https://api.ncbi.nlm.nih.gov/datasets/v2/gene/id/"
+
+
+def _fetch_ncbi_genes(gene_ids: str) -> tuple[list[dict], list[str]]:
+    """Return (gene reports, ids NCBI did not find) for a comma-separated list of Gene IDs."""
+    ids = []
+    for raw in gene_ids.split(","):
+        cleaned = raw.strip().upper().removeprefix("LOC")
+        if not cleaned.isdigit() or int(cleaned) > 4_294_967_295:
+            raise ValueError(f"'{raw.strip()}' is not an NCBI Gene ID (expected e.g. LOC107177604 or 107177604).")
+        ids.append(cleaned)
+
+    response = requests.get(NCBI_GENE_URL + ",".join(ids), timeout=10)
+    response.raise_for_status()
+
+    genes = [report["gene"] for report in response.json().get("reports", [])]
+    found = {gene["gene_id"] for gene in genes}
+    missing = [i for i in ids if i not in found]
+    return genes, missing
+
+
+NCBI_GO_CATEGORIES = {
+    "molecular_functions": "molecular_function",
+    "biological_processes": "biological_process",
+    "cellular_components": "cellular_component",
+}
+
+
+def _summarize_ncbi_gene(gene: dict) -> dict:
+    """Keep only the fields the model needs from one NCBI Datasets gene report."""
+    annotation = (gene.get("annotations") or [{}])[0]
+    location = (annotation.get("genomic_locations") or [{}])[0]
+    span = location.get("genomic_range") or {}
+    go = gene.get("gene_ontology") or {}
+
+    return {
+        "gene_id": gene["gene_id"],
+        "symbol": gene.get("symbol"),
+        "description": gene.get("description"),
+        "organism": gene.get("taxname"),
+        "taxon_id": gene.get("tax_id"),
+        "type": gene.get("type"),
+        "chromosome": location.get("sequence_name"),
+        "location": f'{location.get("genomic_accession_version")}:{span.get("begin")}-{span.get("end")} ({span.get("orientation")})' if span else None,
+        "assembly": f'{annotation.get("assembly_name")} ({annotation.get("assembly_accession")})' if annotation else None,
+        "annotation_release": annotation.get("annotation_name"),
+        "transcript_count": gene.get("transcript_count"),
+        "protein_count": gene.get("protein_count"),
+        "go_terms": {
+            category: {term["go_id"]: term["name"] for term in go[key]}
+            for key, category in NCBI_GO_CATEGORIES.items()
+            if go.get(key)
+        },
+        "ncbi_url": f'https://www.ncbi.nlm.nih.gov/gene/{gene["gene_id"]}',
+    }
+
+
+MAX_NCBI_GENES = 20
+
+
+@tool
+def ncbi_lookup(gene_ids: str) -> str:
+    """
+    Look up genes in the NCBI Gene database (live, over the internet).
+
+    Use this tool when the user gives an NCBI Gene identifier: a symbol like
+    LOC107177604 or a numeric Gene ID like 107177604. These identifiers are NOT
+    in the local protein database, so search_proteins will not find them.
+    Do not use it for UniProt accessions (e.g. A0A067...), InterPro entries
+    (IPR...), GO IDs, or Phytozome IDs (e.g. orange1.1g000123m).
+
+    Args:
+        gene_ids: One or more NCBI Gene IDs separated by commas,
+            e.g. "LOC107177604" or "107177604, LOC102612026". At most 20.
+
+    Returns, for each gene: symbol, description, organism, gene type,
+    chromosome, genomic location, assembly, annotation release, transcript
+    and protein counts, GO terms by category, and a link to the NCBI Gene page.
+    IDs that NCBI does not know are listed under "not_found".
+    """
+    if gene_ids.count(",") >= MAX_NCBI_GENES:
+        return f"Too many IDs: look up at most {MAX_NCBI_GENES} genes per call."
+    try:
+        genes, missing = _fetch_ncbi_genes(gene_ids)
+    except requests.RequestException as e:
+        return f"NCBI could not be reached ({type(e).__name__}). Tell the user to try again later; do not retry in this turn."
+    return json.dumps({
+        "source": "NCBI Gene (live)",
+        "genes": [_summarize_ncbi_gene(gene) for gene in genes],
+        "not_found": missing,
+    })
+
 
 base_model = ChatOpenAI(
     openai_api_base="https://api.ai.it.ufl.edu",
@@ -1189,7 +1281,8 @@ tools = [
     get_entities_for_protein,
     get_proteins_for_entity,
 
-    analyze_orthologs
+    analyze_orthologs,
+    ncbi_lookup,
 ]
 
 llm_with_tools = base_model.bind_tools(tools, parallel_tool_calls=False)
@@ -1268,6 +1361,18 @@ TOOL SELECTION RULES
       results table, so do not list or summarize other candidates.
     - Present results as candidates, not confirmed orthologs.
     - This tool uses local BLAST+ and local database sequences.
+12. NCBI gene identifiers:
+    - LOC followed by digits (e.g. LOC107177604) and bare
+      numeric Gene IDs (e.g. 107177604) are NCBI Gene IDs.
+      They are not in the local database. Use ncbi_lookup
+      directly; do not search the database for them first.
+    - Pass several IDs in one call, separated by commas.
+    - ncbi_lookup data comes live from NCBI, not from the lab
+      database. Say so, and include the NCBI link.
+    - NCBI genes are not linked to database proteins. Never
+      claim an NCBI gene corresponds to a database protein
+      based on its name or description.
+
 
 
 MULTI-STEP WORKFLOW RULES
