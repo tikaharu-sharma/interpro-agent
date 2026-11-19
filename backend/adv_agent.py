@@ -1429,6 +1429,17 @@ ANSWER RULES
 - Do not invent biological relationships.
 - If the tools cannot establish a requested
   relationship, explain the limitation.
+
+ANSWER STYLE
+
+- Be concise. Answer the question with the retrieved facts and stop.
+- Do not add "next steps", suggestions, offers of further help,
+  or closing remarks.
+- Do not add interpretation, background biology, or predicted roles
+  that are not in a tool result.
+- Do not call genes orthologs or homologs unless analyze_orthologs
+  returned that result. A name in a description (e.g. "At2g01680")
+  is not evidence of orthology.
 """
 
 def build_state_context(state: GraphState) -> str:
