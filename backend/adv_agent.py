@@ -12,6 +12,7 @@ from pgvector.sqlalchemy import Vector
 from sentence_transformers import SentenceTransformer
 import subprocess
 import json
+import re
 from sqlalchemy import or_
 
 from langchain_core.tools import tool
@@ -149,6 +150,7 @@ class ProteinState(TypedDict):
     gene: str
     go_terms: list[str]
     go_term_names: dict[str, str]
+    entity_names: dict[str, str]
     entities: list[str]
 
 class ProteinSummaryState(TypedDict):
@@ -234,7 +236,10 @@ def serialize_protein(protein: Protein) -> ProteinState:
         },
         "entities": [
             entity.accession for entity in protein.entities
-        ]
+        ],
+        "entity_names": {
+            entity.accession: entity.name for entity in protein.entities
+        }
     }
 
 def serialize_go_term(go_term: GoTerms) -> GoTermState:
@@ -318,10 +323,18 @@ def get_protein(accession: str, runtime: ToolRuntime) -> Command:
         }
     )
 
+
+# Phytozome Citrus sinensis v1.1 IDs (orange1.1g000195m, also with suffixes like .g or .1)
+# map 1:1 to the CISIN_ gene names stored in protein.gene (CISIN_1g000195mg).
+PHYTOZOME_CITRUS_ID = re.compile(r"\borange1\.1g(\d+)m\b(?:\.\w+)*", re.IGNORECASE)
+
 @tool
 def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id: str | None = None) -> Command:
     """
     Search proteins using their gene name, protein name, or description.
+
+    Phytozome Citrus IDs (e.g. orange1.1g000195m) are accepted as the query
+    and converted automatically to the matching gene name (CISIN_1g000195mg).
 
     Use this tool for text-based searches, such as finding proteins
     whose names or descriptions contain 'kinase'.
@@ -337,8 +350,9 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
 
     if not query.strip():
         raise ValueError("Search query cannot be empty.")
-
-    limit = max(1, min(limit, 100))
+    
+    original_query = query
+    query = PHYTOZOME_CITRUS_ID.sub(r"CISIN_1g\1mg", query)  
 
     with Session(engine) as session:
         protein_query = session.query(Protein).filter(
@@ -373,7 +387,9 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
                 ToolMessage(
                     content=(
                         f"Found {len(protein_data)} proteins "
-                        f"matching '{query}'."
+                        f"matching '{query}'"
+                        + (f" (converted from Phytozome ID '{original_query}')" if query != original_query else "")
+                        + "."
                     ),
                     tool_call_id=runtime.tool_call_id
                 )
@@ -1413,8 +1429,8 @@ The state may contain results from multiple tools.
 ANSWER RULES
 
 - Base conclusions on retrieved data.
-- State a GO term's name only if it appears in the state
-  or a tool result. If you only have the GO ID, give the ID alone.
+- State a GO term's or InterPro entry's name only if it appears in the state
+  or a tool result. If you only have the ID, give the ID alone.
 - Distinguish GO annotations from entity associations.
 - Include relevant protein accessions and GO IDs.
 - Clearly state when results are incomplete.
@@ -1457,7 +1473,7 @@ def build_state_context(state: GraphState) -> str:
                 "description": protein["description"],
                 "gene": protein["gene"],
                 "go_terms": protein["go_term_names"],
-                "entities": protein["entities"]
+                "entities": protein["entity_names"]
             }
             for protein in proteins[:100]
         ],

@@ -13,6 +13,7 @@ export interface Protein {
     go_terms: string[];
     go_term_names: Record<string, string>; // GO ID -> name
     entities: string[];
+    entity_names: Record<string, string>; // IPR ID -> name
 }
 
 export interface ProteinSummary{
