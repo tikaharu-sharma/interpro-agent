@@ -13,6 +13,7 @@ from sentence_transformers import SentenceTransformer
 import subprocess
 import json
 import re
+import gzip
 from sqlalchemy import or_
 
 from langchain_core.tools import tool
@@ -326,15 +327,36 @@ def get_protein(accession: str, runtime: ToolRuntime) -> Command:
 
 # Phytozome Citrus sinensis v1.1 IDs (orange1.1g000195m, also with suffixes like .g or .1)
 # map 1:1 to the CISIN_ gene names stored in protein.gene (CISIN_1g000195mg).
-PHYTOZOME_CITRUS_ID = re.compile(r"\borange1\.1g(\d+)m\b(?:\.\w+)*", re.IGNORECASE)
+# Phytozome Citrus sinensis v1.1 transcript IDs (orange1.1g000195m), also written with a suffix such as .g or .1.
+PHYTOZOME_CITRUS_ID = re.compile(r"\b(orange1\.1g\d+m)\b(?:\.\w+)*", re.IGNORECASE)
+PHYTOZOME_MAP_PATH = Path(__file__).parent / "data" / "phytozome_orange1.1.tsv.gz"
+
+
+def _load_phytozome_map() -> dict[str, dict[str, set[str]]]:
+    """orange1.1 ID -> {"genes": CISIN_ gene names, "accessions": UniProt accessions of that exact transcript}.
+    Built by scripts/build_phytozome_map.py. The ID number usually differs from the gene's, so no text rule works."""
+    mapping = {}
+    with gzip.open(PHYTOZOME_MAP_PATH, "rt") as f:
+        next(f)  # header
+        for line in f:
+            phytozome_id, gene, accession = line.rstrip("\n").split("\t")
+            entry = mapping.setdefault(phytozome_id, {"genes": set(), "accessions": set()})
+            entry["genes"].add(gene)
+            if accession:
+                entry["accessions"].add(accession)
+    return mapping
+
+
+PHYTOZOME_MAP = _load_phytozome_map()
 
 @tool
 def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id: str | None = None) -> Command:
     """
     Search proteins using their gene name, protein name, or description.
 
-    Phytozome Citrus IDs (e.g. orange1.1g000195m) are accepted as the query
-    and converted automatically to the matching gene name (CISIN_1g000195mg).
+    Phytozome Citrus IDs (e.g. orange1.1g000195m or orange1.1g000195m.g) are
+    accepted as the query: pass the ID itself. It is mapped to its CISIN_ gene,
+    and all proteins of that gene are returned.
 
     Use this tool for text-based searches, such as finding proteins
     whose names or descriptions contain 'kinase'.
@@ -353,23 +375,41 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
     
     limit = max(1, min(limit, 100))
 
-    original_query = query
-    query = PHYTOZOME_CITRUS_ID.sub(r"CISIN_1g\1mg", query)
+    phytozome_match = PHYTOZOME_CITRUS_ID.search(query)
+    phytozome_id = phytozome_match[1].lower() if phytozome_match else None
+    phytozome = PHYTOZOME_MAP.get(phytozome_id, {"genes": set(), "accessions": set()})
 
     with Session(engine) as session:
-        protein_query = session.query(Protein).filter(
-            or_(
-                Protein.name.ilike(f"%{query}%"),
-                Protein.gene.ilike(f"%{query}%"),
-                Protein.description.ilike(f"%{query}%")
+        if phytozome_id:
+            protein_query = session.query(Protein).filter(Protein.gene.in_(phytozome["genes"]))
+            # The protein of the exact transcript asked about first, then the gene's other proteins.
+            order = (Protein.accession.in_(phytozome["accessions"]).desc(), Protein.accession)
+        else:
+            protein_query = session.query(Protein).filter(
+                or_(
+                    Protein.name.ilike(f"%{query}%"),
+                    Protein.gene.ilike(f"%{query}%"),
+                    Protein.description.ilike(f"%{query}%")
+                )
             )
-        )
+            order = (Protein.accession,)
         if taxon_id:
             protein_query = protein_query.filter(Protein.taxon_id == taxon_id)
 
         total = protein_query.count()
-        proteins =(protein_query.order_by(Protein.accession).limit(limit).all())
+        proteins = protein_query.order_by(*order).limit(limit).all()
         protein_data = [serialize_protein(protein) for protein in proteins]
+
+    if not phytozome_id:
+        summary = f"Found {total} proteins matching '{query}'"
+    elif not phytozome["genes"]:
+        summary = (f"'{phytozome_id}' is not in the Phytozome orange1.1 -> CISIN gene mapping, so it cannot be "
+                   f"matched to database proteins. Do not claim the gene is absent from the database")
+    else:
+        exact = sorted(phytozome["accessions"])
+        summary = (f"Phytozome ID '{phytozome_id}' belongs to gene {', '.join(sorted(phytozome['genes']))} "
+                   f"(orange1.1 -> CISIN mapping from the JGI GenBank submission). Found {total} proteins for this gene"
+                   + (f"; the protein of this exact transcript is {', '.join(exact)} (listed first)" if exact else ""))
 
     return Command(
         update={
@@ -377,8 +417,7 @@ def search_proteins(query: str, runtime: ToolRuntime, limit: int = 20, taxon_id:
             "messages": [
                 ToolMessage(
                     content=(
-                        f"Found {total} proteins matching '{query}'"
-                        + (f" (converted from Phytozome ID '{original_query}')" if query != original_query else "")
+                        summary
                         + (f". Only the first {len(protein_data)} are returned (limit={limit}): tell the user there are {total} in total, "
                            f"or call again with a higher limit (max 100) if they need all of them" if total > len(protein_data) else "")
                         + "."
