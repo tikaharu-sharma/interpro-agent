@@ -26,6 +26,7 @@ from typing_extensions import NotRequired
 import tempfile
 import shutil
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 
 embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
@@ -1341,6 +1342,103 @@ def ncbi_lookup(gene_ids: str) -> str:
     })
 
 
+NCBI_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+NCBI_PROTEIN_ID = re.compile(r"^(?:XP|NP|YP)_\d+(?:\.\d+)?$")
+
+
+def _fetch_ncbi_proteins(protein_ids: str) -> tuple[list[ET.Element], list[str]]:
+    """Return (GBSeq records, requested IDs NCBI did not return) for comma-separated RefSeq protein accessions."""
+    ids = []
+    for raw in protein_ids.split(","):
+        cleaned = raw.strip().upper()
+        if not NCBI_PROTEIN_ID.match(cleaned):
+            raise ValueError(f"'{raw.strip()}' is not an NCBI RefSeq protein accession (expected e.g. XP_052288562.1).")
+        ids.append(cleaned)
+
+    response = requests.get(
+        NCBI_EFETCH_URL,
+        params={"db": "protein", "id": ",".join(ids), "rettype": "gp", "retmode": "xml"},
+        timeout=10,
+    )
+    if response.status_code == 400 and b"<ERROR>" in response.content:
+        return [], ids  # NCBI answers 400 when none of the requested IDs exist
+
+    response.raise_for_status()
+
+    root = ET.fromstring(response.content)
+    records = root.findall("GBSeq") if root.tag == "GBSet" else []
+    found = {record.findtext("GBSeq_accession-version").split(".")[0] for record in records}
+    missing = [i for i in ids if i.split(".")[0] not in found]
+    return records, missing
+
+def _summarize_protein_domains(record: ET.Element) -> dict:
+    """Accession, name, length and NCBI CDD domain regions of one GBSeq record; repeated domains are grouped."""
+    domains = {}
+    for feature in record.iter("GBFeature"):
+        if feature.findtext("GBFeature_key") != "Region":
+            continue
+        qualifiers = {
+            q.findtext("GBQualifier_name"): q.findtext("GBQualifier_value")
+            for q in feature.iter("GBQualifier")
+        }
+        key = (qualifiers.get("region_name"), qualifiers.get("db_xref"))
+        domain = domains.setdefault(key, {
+            "name": qualifiers.get("region_name"),
+            "description": qualifiers.get("note"),
+            "id": qualifiers.get("db_xref"),
+            "positions": [],
+        })
+        domain["positions"].append(feature.findtext("GBFeature_location"))
+
+    accession = record.findtext("GBSeq_accession-version")
+    return {
+        "accession": accession,
+        "name": record.findtext("GBSeq_definition"),
+        "length": int(record.findtext("GBSeq_length")),
+        "domains": [{**domain, "count": len(domain["positions"])} for domain in domains.values()],
+        "note": None if domains else "No conserved domains annotated by NCBI CDD for this protein (not an error).",
+        "url": f"https://www.ncbi.nlm.nih.gov/protein/{accession}",
+    }
+
+MAX_NCBI_PROTEINS = 20
+
+
+@tool
+def ncbi_protein_domains(protein_ids: str) -> str:
+    """
+    Look up the conserved domains of NCBI RefSeq proteins (live, over the internet).
+
+    Use this tool when the user asks about the domains, motifs or regions of an
+    NCBI protein accession: XP_ (predicted), NP_ (curated) or YP_ (organelle),
+    e.g. XP_052288562.1. These accessions appear in ncbi_lookup results; they are
+    NOT in the local protein database. For a gene ID (LOC...), call ncbi_lookup
+    first to get its protein accessions. Do not use it for UniProt accessions
+    (e.g. A0A067...); use get_entities_for_protein for those.
+
+    Args:
+        protein_ids: One or more RefSeq protein accessions separated by commas,
+            e.g. "XP_052288562.1" or "XP_052288562.1, NP_178216.1". At most 20.
+
+    Returns, for each protein: accession, name, length, a link to the NCBI
+    Protein page, and its domains from NCBI's Conserved Domain Database (CDD):
+    name, description, CDD/Pfam ID, positions in the sequence, and how often the
+    domain repeats. Accessions NCBI does not know are listed under "not_found".
+    """
+    if protein_ids.count(",") >= MAX_NCBI_PROTEINS:
+        return f"Too many IDs: look up at most {MAX_NCBI_PROTEINS} proteins per call."
+    try:
+        records, missing = _fetch_ncbi_proteins(protein_ids)
+    except requests.RequestException as e:
+        return f"NCBI could not be reached ({type(e).__name__}). Tell the user to try again later; do not retry in this turn."
+    return json.dumps({
+        "source": "NCBI Protein, conserved domains from NCBI CDD (live)",
+        "note": ("Domains come from NCBI CDD (Pfam, SMART, COG, NCBI curated), not from InterPro. "
+                 "These proteins are not linked to the local database: do not claim they are absent from it."),
+        "proteins": [_summarize_protein_domains(record) for record in records],
+        "not_found": missing,
+    })
+
+
 base_model = ChatOpenAI(
     openai_api_base="https://api.ai.it.ufl.edu",
     model = "gpt-oss-120b"
@@ -1362,6 +1460,7 @@ tools = [
 
     analyze_orthologs,
     ncbi_lookup,
+    ncbi_protein_domains,
 ]
 
 llm_with_tools = base_model.bind_tools(tools, parallel_tool_calls=False)
@@ -1455,6 +1554,19 @@ TOOL SELECTION RULES
       different ID (UniProt accession, CISIN_ or KPL71_ gene name).
       Never say a gene is absent from the database; at most say
       that it cannot be linked to it automatically.
+13. NCBI protein domains:
+    - XP_, NP_ and YP_ accessions (e.g. XP_052288562.1) are NCBI
+      RefSeq proteins. For their domains, motifs or regions, use
+      ncbi_protein_domains. Never use get_protein, search_proteins
+      or get_entities_for_protein for them.
+    - For the domains of an NCBI gene (LOC... or a Gene ID), call
+      ncbi_lookup first, then ncbi_protein_domains with the protein
+      accessions it returned. Pass all of them in one call.
+    - These domains come from NCBI CDD, not InterPro. Present them
+      as CDD domains with their CDD/Pfam IDs and positions.
+    - If a protein has no domains, say that NCBI CDD annotates no
+      conserved domains for it. Do not suggest domains from memory.
+
 
 
 
