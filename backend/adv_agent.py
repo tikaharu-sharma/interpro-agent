@@ -1,3 +1,5 @@
+import hashlib
+
 from langgraph.graph import StateGraph, START, END
 from typing import Literal, TypedDict, Annotated, Optional
 from langchain_core.messages import ToolMessage, AnyMessage, SystemMessage
@@ -1371,6 +1373,66 @@ def _fetch_ncbi_proteins(protein_ids: str) -> tuple[list[ET.Element], list[str]]
     missing = [i for i in ids if i.split(".")[0] not in found]
     return records, missing
 
+def _sequence_md5(record: ET.Element) -> str:
+    """MD5 of a GenPept record's protein sequence, in the form InterPro's match lookup expects."""
+    sequence = record.findtext("GBSeq_sequence", default="")
+    return hashlib.md5(sequence.upper().encode()).hexdigest().upper()
+
+
+INTERPRO_MATCHES_URL = "https://www.ebi.ac.uk/interpro/matches/api/matches/"
+
+def _interpro_matches(md5:str) -> list[dict] | None:
+    """InterPro's precomputed signature matches for a sequence MD5; None if InterPro has not processed the sequence."""
+    response = requests.get(
+        INTERPRO_MATCHES_URL+md5,
+        timeout=10,
+    )
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()["matches"]
+
+def _summarize_interpro(matches: list[dict] | None) -> dict:
+    """InterPro entries of one protein, each with its member-database signatures and positions."""
+    entries = {}
+    for match in matches or []:
+        signature = match["signature"]
+        entry = signature.get("entry")
+        if not entry:
+            continue  # InterPro-N duplicates, topology predictions (Phobius, TMbed, COILS), unintegrated signatures
+        grouped = entries.setdefault(entry["accession"], {
+            "id": entry["accession"],
+            "name": entry["description"],
+            "type": entry["type"].lower(),
+            "signatures": [],
+        })
+        grouped["signatures"].append({
+            "database": match["source"],
+            "id": signature["accession"],
+            "positions": [f"{loc['start']}-{loc['end']}" for loc in match["locations"]],
+        })
+
+    if matches is None:
+        note = "InterPro has not processed this exact sequence yet: its InterPro entries are unknown (do not say it has no domains)."
+    elif not entries:
+        note = "No InterPro entries match this protein (not an error)."
+    else:
+        note = None
+
+    return {
+        "interpro_entries": list(entries.values()),
+        "interpro_note": note,
+    }
+
+def _interpro_for(record: ET.Element) -> dict:
+    """InterPro part of one protein's domain summary; if EBI is unreachable, say so instead of failing the CDD answer."""
+    try:
+        return _summarize_interpro(_interpro_matches(_sequence_md5(record)))
+    except requests.RequestException as e:
+        return {"interpro_entries": [], "interpro_note": f"InterPro (EBI) could not be reached ({type(e).__name__}): InterPro entries are unavailable; do not retry in this turn."}
+
+
+
 def _summarize_protein_domains(record: ET.Element) -> dict:
     """Accession, name, length and NCBI CDD domain regions of one GBSeq record; repeated domains are grouped."""
     domains = {}
@@ -1395,8 +1457,8 @@ def _summarize_protein_domains(record: ET.Element) -> dict:
         "accession": accession,
         "name": record.findtext("GBSeq_definition"),
         "length": int(record.findtext("GBSeq_length")),
-        "domains": [{**domain, "count": len(domain["positions"])} for domain in domains.values()],
-        "note": None if domains else "No conserved domains annotated by NCBI CDD for this protein (not an error).",
+        "cdd_domains": [{**domain, "count": len(domain["positions"])} for domain in domains.values()],
+        "cdd_note": None if domains else "No conserved domains annotated by NCBI CDD for this protein (not an error).",
         "url": f"https://www.ncbi.nlm.nih.gov/protein/{accession}",
     }
 
@@ -1406,23 +1468,25 @@ MAX_NCBI_PROTEINS = 20
 @tool
 def ncbi_protein_domains(protein_ids: str) -> str:
     """
-    Look up the conserved domains of NCBI RefSeq proteins (live, over the internet).
+    Look up the domains of NCBI RefSeq proteins from two sources: NCBI CDD and
+    InterPro (live, over the internet).
 
-    Use this tool when the user asks about the domains, motifs or regions of an
-    NCBI protein accession: XP_ (predicted), NP_ (curated) or YP_ (organelle),
-    e.g. XP_052288562.1. These accessions appear in ncbi_lookup results; they are
-    NOT in the local protein database. For a gene ID (LOC...), call ncbi_lookup
-    first to get its protein accessions. Do not use it for UniProt accessions
-    (e.g. A0A067...); use get_entities_for_protein for those.
+    Use this tool when the user asks about the domains, motifs, regions, families
+    or InterPro entries of an NCBI protein accession: XP_ (predicted), NP_ (curated)
+    or YP_ (organelle), e.g. XP_052288562.1. These accessions appear in ncbi_lookup
+    results; they are NOT in the local protein database. For a gene ID (LOC...),
+    call ncbi_lookup first to get its protein accessions. Do not use it for UniProt
+    accessions (e.g. A0A067...); use get_entities_for_protein for those.
 
     Args:
         protein_ids: One or more RefSeq protein accessions separated by commas,
             e.g. "XP_052288562.1" or "XP_052288562.1, NP_178216.1". At most 20.
 
     Returns, for each protein: accession, name, length, a link to the NCBI
-    Protein page, and its domains from NCBI's Conserved Domain Database (CDD):
-    name, description, CDD/Pfam ID, positions in the sequence, and how often the
-    domain repeats. Accessions NCBI does not know are listed under "not_found".
+    Protein page, its NCBI CDD domains (name, description, CDD/Pfam ID, positions,
+    repeat count) and its InterPro entries (ID, name, type, with the member-database
+    signatures and positions behind each). Accessions NCBI does not know are listed
+    under "not_found".
     """
     if protein_ids.count(",") >= MAX_NCBI_PROTEINS:
         return f"Too many IDs: look up at most {MAX_NCBI_PROTEINS} proteins per call."
@@ -1430,13 +1494,15 @@ def ncbi_protein_domains(protein_ids: str) -> str:
         records, missing = _fetch_ncbi_proteins(protein_ids)
     except requests.RequestException as e:
         return f"NCBI could not be reached ({type(e).__name__}). Tell the user to try again later; do not retry in this turn."
+    # ponytail: one EBI request per protein, sequential (~0.5 s each, ~10 s for 20); use a thread pool if that is too slow
     return json.dumps({
-        "source": "NCBI Protein, conserved domains from NCBI CDD (live)",
-        "note": ("Domains come from NCBI CDD (Pfam, SMART, COG, NCBI curated), not from InterPro. "
+        "source": "NCBI Protein (live): cdd_* from NCBI CDD; interpro_* from InterPro matches precomputed by EBI for these exact sequences",
+        "note": ("CDD and InterPro are separate sources: show them in separate tables, never merge them. "
                  "These proteins are not linked to the local database: do not claim they are absent from it."),
-        "proteins": [_summarize_protein_domains(record) for record in records],
+        "proteins": [{**_summarize_protein_domains(record), **_interpro_for(record)} for record in records],
         "not_found": missing,
     })
+
 
 
 base_model = ChatOpenAI(
@@ -1556,18 +1622,20 @@ TOOL SELECTION RULES
       that it cannot be linked to it automatically.
 13. NCBI protein domains:
     - XP_, NP_ and YP_ accessions (e.g. XP_052288562.1) are NCBI
-      RefSeq proteins. For their domains, motifs or regions, use
-      ncbi_protein_domains. Never use get_protein, search_proteins
-      or get_entities_for_protein for them.
+      RefSeq proteins. For their domains, motifs, regions, families
+      or InterPro entries, use ncbi_protein_domains. Never use
+      get_protein, search_proteins or get_entities_for_protein for them.
     - For the domains of an NCBI gene (LOC... or a Gene ID), call
-      ncbi_lookup first, then ncbi_protein_domains with the protein
-      accessions it returned. Pass all of them in one call.
-    - These domains come from NCBI CDD, not InterPro. Present them
-      as CDD domains with their CDD/Pfam IDs and positions.
-    - If a protein has no domains, say that NCBI CDD annotates no
-      conserved domains for it. Do not suggest domains from memory.
-
-
+      ncbi_lookup first, then ncbi_protein_domains with all protein
+      accessions it returned, in one call.
+    - The result has two sources per protein. Show both, each in its
+      own table under its own heading ("NCBI CDD domains", "InterPro
+      entries"), unless the user asked for only one source. Never merge
+      them or present CDD domains as InterPro entries or the reverse.
+      For InterPro, show each entry's ID, name and type, and its
+      signatures with their database and positions.
+    - If a source finds nothing, say so for that source (use its
+      cdd_note / interpro_note). Do not suggest domains from memory.
 
 
 MULTI-STEP WORKFLOW RULES
