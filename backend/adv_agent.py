@@ -1632,8 +1632,15 @@ TOOL SELECTION RULES
       own table under its own heading ("NCBI CDD domains", "InterPro
       entries"), unless the user asked for only one source. Never merge
       them or present CDD domains as InterPro entries or the reverse.
-      For InterPro, show each entry's ID, name and type, and its
-      signatures with their database and positions.
+      Table layouts (one row per domain / entry, never one row per
+      signature):
+      CDD:      Domain | Description | CDD ID | Positions | Count
+      InterPro: InterPro ID | Name | Type | Signatures
+      In the Signatures cell, list each signature as
+      "database ID (positions)" separated by "; ", e.g.
+      "Pfam PF12796 (17-112, 156-214); SMART SM00248 (56-84, ...)".
+      Add a Protein column only when the result has several proteins.
+
     - If a source finds nothing, say so for that source (use its
       cdd_note / interpro_note). Do not suggest domains from memory.
 
